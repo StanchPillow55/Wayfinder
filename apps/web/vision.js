@@ -3,26 +3,28 @@
 // frame to frame, in this tab only. No frame is stored, sent, or put in the page model.
 //
 // Signal (the part that is honest about what a webcam and a few lines of JS can do):
-//   - A deliberate head nod, lean, or hand wave in the box = "next".
-//   - Holding still for ~2 s, right after a "next", = "select" the highlighted option.
-//   - Holding still with no deliberate move first does nothing. An empty chair or a
-//     blank stare therefore cannot choose anything.
-//   - Choosing something that needs confirmation takes that signal a second time.
-//     Moving twice quickly declines. The session decides what needs confirmation.
+//   - A clearly large nod, lean, or hand wave in the box = "next".
+//   - A longer large move (about 0.8 s), once it ends, = "select" the highlighted option.
+//   - A large move that goes on past burstMaxMs is walking around. It does nothing, which is
+//     why a choice is made when the move ends and never while it is still going.
+//   - Small expression changes, blinks, brief motion, and ambiguous motion do nothing.
+//   - Becoming still after an expression does not choose anything. An empty chair
+//     or a blank stare cannot choose anything either.
+//   - Choosing something that needs confirmation takes a select signal a second time.
+//     Two quick nexts decline. The session decides what needs confirmation.
 //
 // Failure modes are shown in the UI: dim or changing light, a moving background, a
-// camera that shifts, and the missing Face Detector. A single natural blink is far too
-// small for this method and is deliberately ignored.
+// camera that shifts, and the missing Face Detector. This is not gaze tracking.
 
 const WayfinderVisionCore = (() => {
   const DEFAULTS = {
-    motion: 10, // mean per-pixel change that counts as a deliberate move
+    motion: 28, // clearly larger than a blink or a small expression change
     big: 70, // so big it is a bumped camera or a lighting jump: ignored
-    minFrames: 2, // a move must last at least this many frames
+    minFrames: 4, // a blink or a brief twitch is shorter than this
+    minBurstMs: 320, // brief motion is not a nod
+    selectBurstMs: 650, // a large move at least this long chooses; stillness never does
     burstMaxMs: 1200, // longer than this is walking around, not a nod
-    steadyMs: 2000, // hold still this long after a move to choose
-    armWindowMs: 8000, // the choose signal must come within this long after a move
-    burstCooldownMs: 500,
+    burstCooldownMs: 400,
     selectCooldownMs: 1500,
   };
 
@@ -46,67 +48,66 @@ const WayfinderVisionCore = (() => {
   class Selector {
     constructor(options = {}) {
       this.o = { ...DEFAULTS, ...options };
-      this.reset();
       this.cooldownUntil = 0;
-      this.armedUntil = 0;
+      this.reset();
     }
 
     reset() {
       this.burstStart = null;
       this.burstFrames = 0;
       this.burstTooLong = false;
-      this.steadySince = null;
     }
 
     // One frame. t is ms, energy comes from frameEnergy, present is false when a face
     // detector is running and sees no face. Returns {event, status, progress}.
+    // Stillness never confirms. A face that settles after an expression does nothing.
     push(t, energy, present = true) {
       const o = this.o;
       if (!present) {
         this.reset();
-        this.armedUntil = 0;
         return { event: null, status: "absent", progress: 0 };
       }
       if (energy >= o.big) {
         this.reset();
         return { event: null, status: "ignored", progress: 0 };
       }
-      if (energy >= o.motion) {
-        if (this.burstStart === null) {
-          this.burstStart = t;
-          this.burstFrames = 0;
-          this.burstTooLong = false;
-        }
-        this.burstFrames += 1;
-        if (t - this.burstStart > o.burstMaxMs) this.burstTooLong = true;
-        this.steadySince = null;
-        return { event: null, status: "moving", progress: 0 };
-      }
-      if (this.burstStart !== null) {
-        const ok = this.burstFrames >= o.minFrames && !this.burstTooLong && t >= this.cooldownUntil;
-        this.burstStart = null;
-        this.burstFrames = 0;
-        this.burstTooLong = false;
-        this.steadySince = t;
-        if (ok) {
-          this.armedUntil = t + o.armWindowMs;
+      // Below the deliberate threshold: expression, blink-sized change, or quiet.
+      // Ambiguous energy does not arm a choice and does not confirm.
+      if (energy < o.motion) {
+        if (this.burstStart === null) return { event: null, status: "steady", progress: 0 };
+        const duration = t - this.burstStart;
+        const deliberate =
+          this.burstFrames >= o.minFrames &&
+          duration >= o.minBurstMs &&
+          !this.burstTooLong &&
+          t >= this.cooldownUntil;
+        this.reset();
+        if (deliberate) {
+          if (duration >= o.selectBurstMs) {
+            this.cooldownUntil = t + o.selectCooldownMs;
+            return { event: "select", status: "move", progress: 1 };
+          }
           this.cooldownUntil = t + o.burstCooldownMs;
           return { event: "next", status: "move", progress: 0 };
         }
         return { event: null, status: "settling", progress: 0 };
       }
-      if (this.steadySince === null) this.steadySince = t;
-      if (t < this.armedUntil) {
-        const held = t - this.steadySince;
-        if (held >= o.steadyMs && t >= this.cooldownUntil) {
-          this.armedUntil = 0;
-          this.cooldownUntil = t + o.selectCooldownMs;
-          this.steadySince = null;
-          return { event: "select", status: "held", progress: 1 };
-        }
-        return { event: null, status: "holding", progress: Math.min(1, held / o.steadyMs) };
+      if (this.burstStart === null) {
+        this.burstStart = t;
+        this.burstFrames = 0;
+        this.burstTooLong = false;
       }
-      return { event: null, status: "steady", progress: 0 };
+      this.burstFrames += 1;
+      const duration = t - this.burstStart;
+      if (duration > o.burstMaxMs) this.burstTooLong = true;
+      // Progress only. The choice waits for the move to end, so walking past cannot choose.
+      if (this.burstTooLong) return { event: null, status: "toolong", progress: 0 };
+      const longEnough = duration >= o.minBurstMs;
+      return {
+        event: null,
+        status: longEnough ? "holding" : "moving",
+        progress: longEnough ? Math.min(1, duration / o.selectBurstMs) : 0,
+      };
     }
   }
 
@@ -119,7 +120,7 @@ const WayfinderVisionCore = (() => {
         return {
           kind: "arm",
           cursor,
-          note: "Confirmation waiting. Hold still to confirm, or move twice to decline.",
+          note: "Confirmation waiting. A long deliberate move confirms, or move twice to decline.",
         };
       }
       if (!count) return { kind: "none", note: "No options to move through." };
@@ -176,6 +177,7 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     const core = WayfinderVisionCore;
 
     const toggle = document.querySelector("#vision-toggle");
+    const offButton = document.querySelector("#vision-off");
     const muteButton = document.querySelector("#vision-mute");
     const chip = document.querySelector("#chip-camera");
     const stateNode = document.querySelector("#vision-state");
@@ -193,11 +195,16 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     const BOX = { x: 0.25, y: 0.08, w: 0.5, h: 0.84 };
 
     let on = false;
+    let starting = false;
     let paused = false;
+    // Bumped by an explicit off so a permission request still in flight cannot turn the camera back on.
+    let cameraToken = 0;
     let blocked = false;
     let stream = null;
     let timer = null;
     let detectTimer = null;
+    let loopToken = 0;
+    let detecting = false;
     let detector = null;
     let facePresent = true;
     let previous = null;
@@ -205,10 +212,15 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     let mapper = new core.VisionMapper();
     let lastNextAt = -Infinity;
     let lastStatusKey = "";
+    let faceMissingSince = null;
     const work = document.createElement("canvas");
     work.width = WORK_W;
     work.height = WORK_H;
     const workContext = work.getContext("2d", { willReadFrequently: true });
+    // Two buffers so a frame can be compared with the previous one without allocating every tick.
+    let grayA = null;
+    let grayB = null;
+    let useA = true;
 
     function setState(message) {
       stateNode.textContent = message;
@@ -225,11 +237,20 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     function report() {
       const status = cameraStatus();
       const words = {
-        available: "CAMERA: off. Press C to arm",
-        armed: "CAMERA: live (laptop webcam)",
-        muted: "CAMERA: muted",
-        blocked: "CAMERA: blocked by the browser",
-        unsupported: "CAMERA: not supported here",
+        available: "CAMERA off",
+        armed: "CAMERA on",
+        muted: "CAMERA muted",
+        blocked: "CAMERA blocked",
+        unsupported: "CAMERA not supported here",
+      };
+      const motion =
+        "A short large movement goes to the next option. A longer one, about a second, chooses it.";
+      const live = {
+        available: "CAMERA off.",
+        armed: "CAMERA on.",
+        muted: "CAMERA on.",
+        blocked: "Camera permission was denied. The camera stays off.",
+        unsupported: "CAMERA not supported in this browser.",
       };
       if (chip) {
         chip.textContent = words[status];
@@ -238,7 +259,13 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       muteButton.hidden = !on;
       muteButton.textContent = paused ? "Unmute camera" : "Mute camera";
       muteButton.setAttribute("aria-pressed", String(paused));
-      toggle.textContent = on ? "Camera off" : "Arm camera";
+      // Arm stays pressed while the camera is on. Denial leaves it unpressed.
+      toggle.setAttribute("aria-pressed", on ? "true" : "false");
+      toggle.textContent = on ? "Camera on" : "Arm camera";
+      app.setCaptureStatus({
+        camera: live[status],
+        motion: status === "armed" || status === "muted" ? motion : "",
+      });
       app.reportChannel({ camera: status });
     }
 
@@ -247,7 +274,10 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       if (stream) stream.getTracks().forEach((track) => (track.enabled = !paused));
       previous = null;
       if (paused) setState("Camera muted. Nothing is being watched. Unmute it to move and choose by looking.");
-      else setState("Camera unmuted. Laptop-camera demo, not gaze tracking. Nod once to move.");
+      else
+        setState(
+          "Camera unmuted. Laptop-camera demo, not gaze tracking. A short large movement goes to the next option. A longer one, about a second, chooses it.",
+        );
       report();
     }
 
@@ -279,7 +309,7 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       const state = app.state();
       if (!state) return;
       if (state.pending_confirmation) {
-        cursorNode.textContent = `Confirmation waiting: ${state.pending_confirmation.label}. Move once, then hold still to confirm. Move twice quickly to decline.`;
+        cursorNode.textContent = `Confirmation waiting: ${state.pending_confirmation.label}. A long deliberate move confirms. Two quick moves decline. Or tap Yes or No.`;
       } else {
         cursorNode.textContent = describeCursor(state, getCursor());
       }
@@ -305,13 +335,13 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       });
       if (signal === "next") lastNextAt = now;
       if (plan.kind === "move") {
-        setState("Move seen. Next option.");
+        setState("Clear move. Next option.");
         await app.moveCursor(plan.cursor, "camera");
         showCursor();
       } else if (plan.kind === "select") {
         setCursor(plan.cursor);
         const label = state.branches[plan.cursor] ? state.branches[plan.cursor].label : "option";
-        setState(`Held still. Chose: ${label}.`);
+        setState(`Long move. Chose: ${label}.`);
         await send({ action_id: plan.actionId });
         showCursor();
       } else if (plan.kind === "confirm") {
@@ -336,8 +366,14 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       const y0 = Math.floor(BOX.y * WORK_H);
       const w = Math.floor(BOX.w * WORK_W);
       const h = Math.floor(BOX.h * WORK_H);
+      const needed = w * h;
+      if (!grayA || grayA.length !== needed) {
+        grayA = new Float32Array(needed);
+        grayB = new Float32Array(needed);
+      }
+      const gray = useA ? grayA : grayB;
+      useA = !useA;
       const data = workContext.getImageData(x0, y0, w, h).data;
-      const gray = new Float32Array(w * h);
       for (let i = 0; i < gray.length; i += 1) {
         gray[i] = data[i * 4] * 0.3 + data[i * 4 + 1] * 0.59 + data[i * 4 + 2] * 0.11;
       }
@@ -371,19 +407,26 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     const STATUS_TEXT = {
       absent: "No face seen in the box. Nothing will be chosen. Move into the box.",
       ignored: "The picture jumped (light change or the camera moved). Ignored.",
-      moving: "Moving. If this is a nod, stop and hold still.",
-      settling: "That movement was too short or too long to count. Hold still, then try one clear nod.",
-      steady: "Steady. Nod once to move to the next option. Holding still alone does nothing.",
-      holding: "Move seen. Keep holding still to choose the highlighted option.",
+      moving: "Large move. Stop now for the next option, or keep going for about a second to choose this one.",
+      holding: "Large move. Keep going until the bar is full, then stop, to choose this option.",
+      toolong: "That has gone on too long to be a nod. Nothing will be chosen.",
+      settling: "That movement was too small, too short, or too long. Nothing was chosen.",
+      steady:
+        "CAMERA on. A short large movement goes to the next option. A longer one, about a second, chooses it.",
     };
 
     function frame() {
-      if (!on || paused || video.readyState < 2) return;
+      if (!on || paused || !selector || video.readyState < 2) return;
+      // The frame loop only reads the stream that start() already opened.
       const now = performance.now();
       const current = grayRegion();
       const energy = previous ? core.frameEnergy(previous, current) : 0;
       previous = current;
-      const result = selector.push(now, energy, facePresent);
+      if (facePresent) faceMissingSince = null;
+      else if (faceMissingSince === null) faceMissingSince = now;
+      // A brief detector miss must not wipe a nod. A still empty chair still does nothing.
+      const faceGone = faceMissingSince !== null && now - faceMissingSince > 600;
+      const result = selector.push(now, energy, !(faceGone && energy < selector.o.motion));
       meter.textContent = `Motion ${energy.toFixed(1)} of ${selector.o.motion} needed. ${result.status}.`;
       drawOverlay(result.status, result.progress);
       if (result.event) {
@@ -400,7 +443,8 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     }
 
     async function detectLoop() {
-      if (!detector || !on || video.readyState < 2) return;
+      if (detecting || !detector || !on || video.readyState < 2) return;
+      detecting = true;
       try {
         const faces = await detector.detect(video);
         facePresent = faces.length > 0;
@@ -409,10 +453,43 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
         detector = null;
         facePresent = true;
         setState("The browser's Face Detector failed, so a fixed box is used and nobody checks that a face is in it.");
+      } finally {
+        detecting = false;
+      }
+    }
+
+    function stopLoops() {
+      loopToken += 1;
+      if (timer) window.clearInterval(timer);
+      if (detectTimer) window.clearInterval(detectTimer);
+      timer = null;
+      detectTimer = null;
+    }
+
+    function beginLoops() {
+      stopLoops();
+      const token = loopToken;
+      timer = window.setInterval(() => {
+        if (token !== loopToken || !on) return;
+        frame();
+      }, 90);
+      if (detector) {
+        detectTimer = window.setInterval(() => {
+          if (token !== loopToken || !on) return;
+          detectLoop();
+        }, 300);
       }
     }
 
     async function start() {
+      // Already on, or a permission request is in flight. Never stop from this path.
+      if (on || starting) return;
+      if (blocked) {
+        setState("Camera permission was denied. The camera stays off. Nothing is being captured.");
+        toggle.setAttribute("aria-pressed", "false");
+        report();
+        return;
+      }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setState(
           "This browser cannot open a camera here. It needs getUserMedia on localhost or https. " +
@@ -420,6 +497,8 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
         );
         return;
       }
+      const mine = ++cameraToken;
+      starting = true;
       setState("Asking for the laptop camera. Allow it if the browser asks.");
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -428,33 +507,66 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
         });
       } catch (error) {
         const denied = error && (error.name === "NotAllowedError" || error.name === "SecurityError");
-        setState(
-          denied
-            ? "Camera permission was denied. Nothing is being captured, and the camera selector is off. The page, voice, and typed commands still work."
-            : `The camera could not be opened (${error && error.name ? error.name : "unknown error"}). Nothing is being captured, and the camera selector is off.`,
-        );
+        starting = false;
+        on = false;
         stream = null;
         blocked = Boolean(denied);
+        toggle.setAttribute("aria-pressed", "false");
+        setState(
+          denied
+            ? "Camera permission was denied. The camera stays off. Nothing is being captured."
+            : `The camera could not be opened (${error && error.name ? error.name : "unknown error"}). The camera stays off. Nothing is being captured.`,
+        );
         report();
         return;
       }
+      if (mine !== cameraToken) {
+        starting = false;
+        stream.getTracks().forEach((track) => track.stop());
+        stream = null;
+        return;
+      }
+      starting = false;
       blocked = false;
       paused = false;
+      video.muted = true;
+      video.defaultMuted = true;
+      video.playsInline = true;
+      video.autoplay = true;
       video.srcObject = stream;
-      try {
-        await video.play();
-      } catch (_error) {
-        // Autoplay of a muted camera stream is allowed. If not, frames simply will not arrive.
-      }
+      // Show the box as soon as the stream exists so it cannot flash closed again.
       on = true;
       toggle.setAttribute("aria-pressed", "true");
       stage.hidden = false;
       tuning.hidden = false;
+      stream.getVideoTracks().forEach((track) => {
+        track.onended = () => {
+          // Do not hide the box and do not request the camera again. That loop was the flap.
+          if (!on || paused) return;
+          setState("The camera stream ended. The preview stays up. Turn camera off is the only stop.");
+        };
+      });
+      try {
+        if (video.readyState < 1) {
+          await new Promise((resolve) => {
+            const done = () => resolve();
+            video.addEventListener("loadedmetadata", done, { once: true });
+            window.setTimeout(done, 1200);
+          });
+        }
+        await video.play();
+      } catch (error) {
+        setState(
+          `The camera opened but the preview did not play (${error && error.name ? error.name : "unknown error"}). The stream stays on. This is not gaze tracking.`,
+        );
+      }
+      if (mine !== cameraToken || !on) return;
       previous = null;
       selector = new core.Selector({ motion: Number(threshold.value) });
       mapper = new core.VisionMapper();
       lastStatusKey = "";
       facePresent = true;
+      faceMissingSince = null;
       detector = null;
       if ("FaceDetector" in window) {
         try {
@@ -465,22 +577,20 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       }
       setState(
         detector
-          ? "Camera on. Laptop-camera demo, not gaze tracking. A face check is running. Put your face in the box, then nod once to move."
-          : "Camera on. Laptop-camera demo, not gaze tracking. This browser has no Face Detector, so a fixed box is used and nobody checks that a face is in it. Put your face in the box, then nod once to move.",
+          ? "CAMERA on. A short large movement goes to the next option. A longer one, about a second, chooses it. A face check is running. This is not gaze tracking."
+          : "CAMERA on. A short large movement goes to the next option. A longer one, about a second, chooses it. This browser has no Face Detector, so a fixed box is used. This is not gaze tracking.",
       );
-      timer = window.setInterval(frame, 90);
-      if (detector) detectTimer = window.setInterval(detectLoop, 300);
+      beginLoops();
       showCursor();
       report();
     }
 
     function stop(message) {
+      cameraToken += 1;
       on = false;
+      starting = false;
       paused = false;
-      if (timer) window.clearInterval(timer);
-      if (detectTimer) window.clearInterval(detectTimer);
-      timer = null;
-      detectTimer = null;
+      stopLoops();
       if (stream) stream.getTracks().forEach((track) => track.stop());
       stream = null;
       video.srcObject = null;
@@ -492,19 +602,28 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       report();
     }
 
-    toggle.addEventListener("click", () => {
-      if (on) stop("Camera is off. The camera selector is stopped. Nothing was recorded.");
-      else start();
+    toggle.addEventListener("click", () => start());
+    offButton.addEventListener("click", () => {
+      // The gesture that arms capture must not also run this stop.
+      if (app.armingGesture()) return;
+      if (!on && !starting) {
+        setState("Camera is already off.");
+        return;
+      }
+      stop("Camera is off. Nothing is being captured.");
     });
-    muteButton.addEventListener("click", () => setPaused(!paused));
+    muteButton.addEventListener("click", () => {
+      if (app.armingGesture()) return;
+      if (!on) return;
+      setPaused(!paused);
+    });
     window.addEventListener("keydown", (event) => {
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
       const tag = event.target.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (event.key.toLowerCase() === "c") {
         event.preventDefault();
-        if (on) stop("Camera is off. The camera selector is stopped. Nothing was recorded.");
-        else start();
+        start();
       }
     });
 
@@ -514,7 +633,13 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
 
     document.addEventListener("wayfinder:render", (event) => {
       setCursor(event.detail.branch_cursor ? event.detail.branch_cursor.index : 0);
-      if (on) showCursor();
+      // A re-render must not hide a live preview or turn the camera into a toggle.
+      if (on && stream) {
+        stage.hidden = false;
+        tuning.hidden = false;
+        showCursor();
+      }
+      report();
     });
     report();
 
@@ -527,6 +652,7 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     // active only while "Use by looking" is on.
     window.WayfinderVision = {
       cameraStatus,
+      arm: start,
       handleDeviceEvent(payload) {
         if (!on || paused) return null;
         const signal = mapper.feed(payload);

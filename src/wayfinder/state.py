@@ -65,6 +65,8 @@ class Session:
         self.journey: list[dict] = []
         self.journey_url = ""
         self.project: str | None = None
+        # Reader, Goal, Project, Shop, or Jobs. Empty until a command or a page sets it.
+        self.capability_mode: str = ""
         self.branch_limit = 5
         self.preferred_channels: list[str] = []
         # Output switch. "all" means every permitted output is on. Switching never clears the task.

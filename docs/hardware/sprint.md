@@ -16,7 +16,7 @@ Rules for the whole sprint:
 Preflight, once, before the clock starts:
 
 ```bash
-cd /Users/bradleyharaguchi/Wayfinder
+cd <your clone of this repo>
 source .venv/bin/activate
 scripts/hardware/bringup.sh        # lists ports and tools; prints the exact install line for anything missing
 ```

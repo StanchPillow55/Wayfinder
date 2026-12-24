@@ -7,7 +7,7 @@ Run it from the repo root. Cable first: a **USB-C data** cable (many are charge-
 ## Once
 
 ```bash
-cd /Users/bradleyharaguchi/Wayfinder
+cd <your clone of this repo>
 scripts/hardware/bringup.sh            # shows what is missing and prints the exact install commands
 ```
 

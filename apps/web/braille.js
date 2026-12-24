@@ -50,6 +50,7 @@
   }
 
   function schedule(ms, fn) {
+    if (pendingTimers.length > WINDOW * 4) return;
     const token = animToken;
     const timer = setTimeout(() => {
       if (token !== animToken) return;
@@ -71,6 +72,8 @@
 
   function buildPlate() {
     const plate = document.querySelector("#braille-plate");
+    if (!plate) return;
+    if (slots.length === WINDOW) return;
     plate.replaceChildren();
     slots = [];
     for (let row = 0; row < ROWS; row += 1) {

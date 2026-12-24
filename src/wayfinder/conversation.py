@@ -14,9 +14,11 @@ Memory has three kinds, all local and with no account:
 
 from __future__ import annotations
 
+import re
 import time
 
 from wayfinder import capabilities, goals
+from wayfinder.gateway import constraints_in
 from wayfinder.memory import MemoryError
 from wayfinder.models import Control, Intent
 from wayfinder.semantic import RENDERERS
@@ -177,6 +179,7 @@ def inherit(session: Session, previous: Session) -> None:
     session.journey = [dict(item) for item in previous.journey]
     session.journey_url = previous.journey_url
     session.project = previous.project
+    session.capability_mode = previous.capability_mode
     session.channel_status = dict(previous.channel_status)
     session.memory_lines = list(previous.memory_lines)
     if previous.goal_plan:
@@ -200,15 +203,48 @@ def _workspace_body(session: Session) -> dict:
     }
 
 
+_ROOM_PROJECTS = {
+    "book a room": "book a room",
+    "book room": "book a room",
+    "room booking": "book a room",
+    "room request": "book a room",
+    "my room booking": "book a room",
+}
+_BARE_ROOM_GOALS = {"book a room", "book room", "reserve a room", "request a room"}
+
+
+def project_alias(name: str) -> str | None:
+    """Room-booking names share one saved project, so continue can find it."""
+    cleaned = " ".join(name.split()).lower()
+    cleaned = re.sub(r"^(?:to|my|the)\s+", "", cleaned).strip()
+    return _ROOM_PROJECTS.get(cleaned)
+
+
 def save_project(session: Session, name: str) -> str:
+    alias = project_alias(name)
+    stored = alias or " ".join(name.split()).lower()
+    body = _workspace_body(session)
+    # A room-booking project remembers the form, not whichever page happened to be open.
+    room_task = bool(alias) and not (body.get("goal") or {}).get("text")
+    if room_task:
+        body["target"] = "form"
+        body["url"] = ""
+        body["goal"] = {"text": "book a room", "constraints": []}
+        body["goal_plan"] = {"text": "book a room", "status": "paused"}
     try:
-        runtime.memory.save_workspace(name, _workspace_body(session))
+        runtime.memory.save_workspace(stored, body)
     except MemoryError as exc:
         return f"I could not save that project ({exc}). Nothing was stored."
-    session.project = " ".join(name.split()).lower()
+    session.project = stored
+    session.capability_mode = "Project"
     note(session, "project", f"Saved the project {session.project}")
+    if room_task:
+        return (
+            f"Project: {session.project}. Saved. "
+            f"Say continue {session.project} to open the room request form and pick it up."
+        )
     return (
-        f"Saved this as the project {session.project}: your goal, constraints, and path. "
+        f"Project: {session.project}. Saved this as the project {session.project}: your goal, constraints, and path. "
         "The page itself is not saved, and no audio or video is stored. Say continue and its name to pick it up later."
     )
 
@@ -228,17 +264,17 @@ def set_renderer(session: Session, renderer: str) -> str:
         raise ValueError("unknown_renderer")
     session.renderer = renderer
     spec = RENDERERS[renderer]
-    session.speech_muted = not spec["audio"]
+    # Which sensation leads. Speech keeps going, and the page and its choices stay.
     if renderer == "tactile":
-        tail = "Audio is off. Braille, the tactile cue, and the switches work."
+        tail = "Braille and the motor cue play along with the page. The choices stay on screen."
     elif renderer == "visual":
-        tail = "Audio is off. Cards, Braille, and the switches still work."
+        tail = "The page and the choices stay on screen. Speech can keep going."
     elif renderer == "hands_free":
-        tail = "Voice and camera are armed. Press once in the browser if it asks for permission."
+        tail = "Voice and camera are armed. The page and the choices stay on screen. Press once in the browser if it asks for permission."
     elif renderer == "audio":
-        tail = "Audio is on."
+        tail = "Speech is on. The page and the choices stay on screen."
     else:
-        tail = "Every output is on."
+        tail = "Speech, the page, Braille, and the motor cue are all on together."
     return f"Output set to {spec['label']}. {tail} Your goal and your path are kept."
 
 
@@ -290,6 +326,20 @@ def start_goal(session: Session, intent: Intent, turn_id: str, trace_id: str, ev
     }
     note(session, "goal", f"New priority: {spec.text}" if interrupt else f"Goal: {spec.text}")
     select(session, events, trace_id, turn_id, "goal_planner", spec.text[:90])
+    session.capability_mode = "Goal"
+    if spec.text.lower() in _BARE_ROOM_GOALS:
+        if session.browser_target != "form":
+            orch.open_target(session, "form")
+        if session.mode != "browser":
+            session.goal_plan["status"] = "saved"
+            return orch._finish(
+                session,
+                f"Goal: {spec.text}. The room request form needs a live browser, and it is not available, so I changed nothing.",
+                turn_id, trace_id, events,
+            )
+        session.goal_plan["status"] = "paused"
+        session.goal_plan["next"] = "Choose a step on the room request form."
+        return orch._reorient(session, turn_id, trace_id, events, f"Goal: {spec.text}.")
     if session.mode != "browser":
         session.goal_plan["status"] = "saved"
         return orch._finish(
@@ -363,7 +413,7 @@ def advance_goal(
         step["status"] = "verified" if ok else (verification.status.lower() if verification else "failed")
         if not ok:
             plan["status"] = "stuck"
-            lines.append(f"Step {number}: {control.label}. It did not verify, so I stopped. Nothing else was done.")
+            lines.append(f"Step {number}: {control.label}. That did not change the page, so I stopped. Nothing else was done.")
             break
         recipe = control.semantic_target.partition("|")[2]
         if control.id.startswith("add-"):
@@ -372,7 +422,7 @@ def advance_goal(
             plan["searched"] = True
         if recipe.startswith("filter:"):
             plan["used"].append(control.id)
-        lines.append(f"Step {number}: {control.label}. Verified.")
+        lines.append(f"Step {number}: {control.label}.")
     else:
         plan["status"] = "paused"
         lines.append(f"I took {goals.MAX_AUTO_STEPS} steps and paused. Say continue to go on, or stop.")
@@ -451,6 +501,8 @@ def handle(session: Session, intent: Intent, turn_id: str, trace_id: str, events
         if session.mode == "browser" and session.observation is not None and session.observation.fulltext:
             extra = " Page text: " + " ".join(session.observation.fulltext.split())[:600]
         return orch._finish(session, session.last_speech + extra, turn_id, trace_id, events)
+    if kind == "add_constraint":
+        return add_constraint(session, intent.text or "", turn_id, trace_id, events)
     if kind == "forget_constraint":
         return forget(session, intent.value, turn_id, trace_id, events)
     if kind == "just_do_it":
@@ -498,6 +550,8 @@ def handle(session: Session, intent: Intent, turn_id: str, trace_id: str, events
         return orch._finish(session, save_project(session, str(intent.value)), turn_id, trace_id, events, meta=True)
     if kind == "continue_project":
         return continue_project(session, str(intent.value), turn_id, trace_id, events)
+    if kind == "open_page":
+        return open_page(session, str(intent.value or ""), turn_id, trace_id, events)
     if kind == "set_preference":
         return set_preference(session, str(intent.field), str(intent.value), turn_id, trace_id, events)
     if kind == "reset_preferences":
@@ -520,11 +574,36 @@ def explain_that(session: Session) -> str:
     if not record:
         return "There is nothing to explain yet. Ask what is here first."
     status = record.get("verification") or (session.last_verification.status if session.last_verification else "not checked")
+    checked = {
+        "SUCCESS": "The fresh read matched that action",
+        "PARTIAL": "Only part of the fresh read matched",
+        "FAILURE": "The fresh read did not match, so that change was not kept",
+        "AMBIGUOUS": "The fresh read was not clear, so nothing was assumed",
+    }.get(str(status), "The page was re-read")
     others = ", ".join(record.get("alternative_branches") or []) or "none"
     return (
         f"I chose {record['chosen_label']}. Policy said {record['policy_outcome']}. "
-        f"Risk class {record['risk_class']}. The page re-read result was {status}. "
+        f"Risk class {record['risk_class']}. {checked}. "
         f"Evidence: {record['evidence']}. Other options were: {others}."
+    )
+
+
+def add_constraint(session: Session, text: str, turn_id: str, trace_id: str, events: list[dict]) -> dict:
+    """Answer "add the constraint ...". The turn already recorded it; the goal does not change."""
+    from wayfinder import orchestrator as orch
+
+    names = [name.replace("_", " ") for name in constraints_in(text)]
+    if not names:
+        return orch._finish(
+            session,
+            "I did not recognize a constraint in that, so nothing was added. "
+            "I know step-free, evening, alert, budget, remote, and large print.",
+            turn_id, trace_id, events, meta=True,
+        )
+    select(session, events, trace_id, turn_id, "memory_agent", "add constraint")
+    noun = "constraint" if len(names) == 1 else "constraints"
+    return orch._reorient(
+        session, turn_id, trace_id, events, f"Added the {' and '.join(names)} {noun}. Your goal is unchanged."
     )
 
 
@@ -569,18 +648,59 @@ def set_preference(session: Session, key: str, value: str, turn_id: str, trace_i
     return orch._reorient(session, turn_id, trace_id, events, prefix)
 
 
+def open_page(session: Session, target: str, turn_id: str, trace_id: str, events: list[dict]) -> dict:
+    """Shop and jobs are typed commands, the same path as the page buttons."""
+    from wayfinder import orchestrator as orch
+
+    pages = {
+        "shop": ("commerce_agent", "Shop", "Shop. You can browse and compare the goods on this page."),
+        "jobs": ("jobs_agent", "Jobs", "Jobs. You can browse and compare the roles on this page."),
+    }
+    spec = pages.get(target)
+    if spec is None:
+        return orch._finish(session, f"I did not understand {target}.", turn_id, trace_id, events, meta=True)
+    agent, label, lead = spec
+    if not capabilities.is_enabled(session.capabilities_off, agent):
+        return orch._finish(
+            session,
+            f"{label} is turned off in the capability list, so I did not open that page.",
+            turn_id, trace_id, events, meta=True,
+        )
+    session.capability_mode = label
+    chosen = select(session, events, trace_id, turn_id, agent, f"open {target}", via="browser_navigator")
+    orch.open_target(session, target)
+    if session.mode != "browser":
+        return orch._finish(
+            session,
+            f"{label}. That local page needs a live browser, and it is not available, so I changed nothing.",
+            turn_id, trace_id, events,
+        )
+    orch._reorient(session, turn_id, trace_id, events, lead)
+    # Reading the new page selects the Reader too. The specialist is still who opened it.
+    session.selected = chosen
+    return orch._view(session)
+
+
 def continue_project(session: Session, name: str, turn_id: str, trace_id: str, events: list[dict]) -> dict:
     from wayfinder import orchestrator as orch
     from wayfinder.models import Goal
 
+    alias = project_alias(name)
     body = runtime.memory.load_workspace(name)
+    if body is None and alias:
+        body = runtime.memory.load_workspace(alias)
     if body is None:
-        saved = projects()
-        tail = f" Saved projects: {', '.join(saved)}." if saved else " No project has been saved yet. Say: save this as, then a name."
-        return orch._finish(session, f"I have no project called {name}.{tail}", turn_id, trace_id, events, meta=True)
+        shown = alias or " ".join(name.split()).lower()
+        if alias or "room" in shown:
+            tail = " Say project book a room to start it, or say book a room to open the form."
+        else:
+            saved = projects()
+            tail = f" Saved projects: {', '.join(saved)}." if saved else " Say project and a name to start one."
+        return orch._finish(session, f"I have no project called {shown}.{tail}", turn_id, trace_id, events, meta=True)
     select(session, events, trace_id, turn_id, "memory_agent", f"continue {body['name']}")
     session.goal = Goal.model_validate(body.get("goal") or {})
     session.project = body["name"]
+    session.capability_mode = "Project"
     session.density = body.get("density", session.density)
     session.branch_limit = int(body.get("branch_limit", session.branch_limit))
     for item in body.get("journey") or []:
@@ -595,8 +715,7 @@ def continue_project(session: Session, name: str, turn_id: str, trace_id: str, e
     )
     orch.open_target(session, body.get("target") or "fixture", body.get("url") or None)
     goal_line = f" Your goal was: {session.goal.text}." if session.goal.text else ""
-    more = " Say continue to go on with it." if session.goal_plan else ""
     return orch._reorient(
         session, turn_id, trace_id, events,
-        f"Continuing the project {body['name']}.{goal_line}{more} Page contents are not saved, so the page is read fresh.",
+        f"Project: {body['name']}. Continuing that project.{goal_line} The page is read fresh.",
     )

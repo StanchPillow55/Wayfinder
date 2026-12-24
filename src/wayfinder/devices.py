@@ -143,9 +143,16 @@ class SerialLink:
                 with self.lock:
                     handle = self.serial
                 raw = handle.readline()
-            except Exception:
+            except Exception as exc:
                 self.errors += 1
+                if self.errors <= 4:
+                    print(
+                        f"wayfinder serial read error board={self.board_id} errors={self.errors} "
+                        f"{type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
                 if not self._reconnect():
+                    print(f"wayfinder serial reader stopped board={self.board_id} errors={self.errors}", flush=True)
                     break
                 continue
             if not raw:
@@ -156,8 +163,14 @@ class SerialLink:
             try:
                 data = json.loads(raw.decode("utf-8"))
                 message = parse_device_message(data)
-            except Exception:
+            except Exception as exc:
                 self.errors += 1
+                if self.errors <= 6:
+                    print(
+                        f"wayfinder serial parse error board={self.board_id} errors={self.errors} "
+                        f"{type(exc).__name__} line={raw[:80]!r}",
+                        flush=True,
+                    )
                 continue
             if message.type in {"ack", "error"}:
                 ack_id = str(message.payload.get("ack_message_id", ""))
@@ -176,35 +189,56 @@ class SerialLink:
                     self.errors += 1
 
     def _reconnect(self) -> bool:
-        """Re-open the port with backoff. Failure leaves the link closed."""
+        """Re-open the port with backoff. Keeps trying until shutdown.
+
+        A replug removes the device node for a moment. Giving up would leave
+        the bench unresponsive until the Mac process is restarted.
+        """
         if self.opener is None:
             self.failed = True
             return False
-        for delay in self.backoff_s:
-            if self.stop.wait(delay):
-                return False
-            try:
-                replacement = self.opener()
-            except Exception:
-                self.errors += 1
-                continue
-            with self.lock:
+        while not self.stop.is_set():
+            for delay in self.backoff_s:
+                if self.stop.wait(delay):
+                    return False
                 try:
-                    self.serial.close()
+                    replacement = self.opener()
                 except Exception:
-                    pass
-                self.serial = replacement
-            self.reconnects += 1
-            self.failed = False
-            return True
-        self.failed = True
+                    self.errors += 1
+                    continue
+                with self.lock:
+                    try:
+                        self.serial.close()
+                    except Exception:
+                        pass
+                    self.serial = replacement
+                self.reconnects += 1
+                self.failed = False
+                return True
+            self.failed = True
+            if self.stop.wait(1.0):
+                return False
         return False
 
 
 def _pyserial_opener(port: str):
+    """Open the port without driving DTR or RTS.
+
+    pyserial asserts both lines on open. On the ESP32-S3 native USB port that
+    is USB_UART_CHIP_RESET into download mode (boot: DOWNLOAD), so the flashed
+    app stops and a button press never becomes a touch.event. Leaving the
+    control lines alone keeps the app running.
+    """
     import serial
 
-    return serial.Serial(port, 115200, timeout=0.3)
+    handle = serial.Serial()
+    handle.port = port
+    handle.baudrate = 115200
+    handle.timeout = 0.3
+    handle.dsrdtr = True  # skip the DTR update in Serial.open
+    handle._update_rts_state = lambda: None  # skip the RTS update too
+    handle.open()
+    return handle
 
 
 class DevicePlane:
@@ -336,7 +370,25 @@ class DevicePlane:
         board.loopback = loopback
         board.status = "loopback" if loopback else "usb"
         board.error = None
+        if not loopback:
+            # Bench log only. The port name is the configured device path, not a secret.
+            print(
+                f"wayfinder serial open board={board.board_id} status={board.status} physical_ack=False",
+                flush=True,
+            )
         return board
+
+    def _note_physical_ack(self, board: Board, status: str) -> None:
+        """A typed health line or ack from a non-loopback link. Not a motor run."""
+        first = not board.physical_ack
+        board.physical_ack = True
+        board.physical_ack_ms = self.now_ms()
+        board.last_ack_status = status
+        if first:
+            print(
+                f"wayfinder physical_ack board={board.board_id} status={board.status} physical_ack=True",
+                flush=True,
+            )
 
     def _relay(self, message: DeviceMessage) -> None:
         board = self.boards.get(message.source)
@@ -344,6 +396,12 @@ class DevicePlane:
             board.boot_health = dict(message.payload)
             firmware = message.payload.get("firmware")
             board.firmware = firmware if isinstance(firmware, str) else None
+            # An unsolicited health line whose source is this board is itself a
+            # typed message from the board on this port. Native USB-Serial/JTAG
+            # can drop the ack to a probe's health command inside the post-open
+            # dead window while still delivering this boot line, so treat it as a
+            # physical health ACK. It is still health only: never a motor run.
+            self._note_physical_ack(board, str(message.payload.get("status", "ready")))
         if self.on_event is not None:
             self.on_event(message)
 
@@ -474,10 +532,10 @@ class DevicePlane:
             board.last_ack_status = code
             return self._result(code, False, board, started, raw)
         status = str(payload.get("status", "ok"))
-        board.last_ack_status = status
         if not board.loopback:
-            board.physical_ack = True
-            board.physical_ack_ms = self.now_ms()
+            self._note_physical_ack(board, status)
+        else:
+            board.last_ack_status = status
         moved = status == "ok"
         if isinstance(payload.get("observed_angle_deg"), int):
             board.last_angle = payload["observed_angle_deg"]
@@ -603,6 +661,7 @@ class DevicePlane:
         """
         rows: list[dict[str, object]] = []
         for board in self.boards.values():
+            link = self.links.get(board.board_id)
             rows.append(
                 {
                     "id": board.board_id,
@@ -616,6 +675,10 @@ class DevicePlane:
                     "firmware": board.firmware,
                     "error": board.error,
                     "physical_motor_ran": False,
+                    "reader_alive": bool(link and link.thread and link.thread.is_alive()),
+                    "reader_errors": link.errors if link else 0,
+                    "reader_reconnects": link.reconnects if link else 0,
+                    "reader_failed": link.failed if link else False,
                 }
             )
         return rows
@@ -758,11 +821,18 @@ def probe_board(board_id: str, port: str, *, attempts: int = 4, out=None) -> int
     if board.status == "error":
         print(f"Cannot open {port}: {board.error}", file=out)
         return 2
+    # Native USB-Serial/JTAG (ESP32-S3/P4) drops bytes for ~1-2 s after the host
+    # opens the port, and opening can assert DTR and reset the board. Opening
+    # immediately and pinging lands the health request in that dead window, which
+    # is the usual cause of "no ACK" on a board that clearly talks in a monitor.
+    # Wait for the link to settle and absorb the unsolicited boot health line
+    # (which _relay uses to mark physical_ack) before pinging.
+    time.sleep(2.0)
     code = 1
     try:
         for attempt in range(1, attempts + 1):
             result = plane.ping(board_id)
-            if result.acknowledged and board.physical_ack:
+            if (result.acknowledged and board.physical_ack) or board.physical_ack:
                 print(
                     f"Typed health ACK from {board_id} on {port} (attempt {attempt}). "
                     "This is a health ACK only. The motor has not been commanded.",
@@ -777,8 +847,9 @@ def probe_board(board_id: str, port: str, *, attempts: int = 4, out=None) -> int
                 print(f"The port answered as a different board. Not {board_id}.", file=out)
                 code = 3
                 break
-            # Opening the port can reset an ESP32; give it time to boot.
-            time.sleep(0.8)
+            # Opening the port can reset an ESP32; give it time to boot and for a
+            # late unsolicited health line to arrive on the reader thread.
+            time.sleep(1.2)
         else:
             print(
                 f"No typed ACK from {board_id} on {port}. If nothing is flashed, "
