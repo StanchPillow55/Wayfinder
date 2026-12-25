@@ -16,8 +16,8 @@ Keep both suites green: the Harbor Line fixture suite and the browser MVP suite.
 | Phase 3 Bounded live-browser interaction and verification | Complete for local pages. |
 | Phase 4 Software MVP across page patterns | Complete for FAQ, search, form, a content page, and the unsupported fallback. |
 | Phase 5 Physical DevKit and motor | Not complete. No physical ACK. The motor has not been run by this software. |
-| Phase 6 BOX-3 display and touch | Mac adapter only. No firmware. |
-| Phase 7 Voice, perception, generalization | Not started. A text-only glance projection exists on the Mac. |
+| Phase 6 BOX-3 display and touch | Mac adapter and an unflashed firmware scaffold that draws nothing. |
+| Phase 7 Voice, perception, generalization | Browser speech and laptop-camera input work in the Mac UI. No BOX-3 voice or P4X-EYE camera firmware. |
 
 ## Files allowed to change
 
@@ -30,7 +30,7 @@ Software continuation may touch `src/wayfinder/`, `apps/`, `tests/`, `firmware/d
 - ADR-003. Harbor Line is the fixture, fallback, and test environment. The software MVP is the bounded live browser.
 - ADR-004. The actuator is a 130 mini DC brushless motor. Pose meaning is a motor run. Proposal 2.4 supersedes both 2.3 drafts. The other draft's envelope names are not adopted.
 - D-010. Say when an outcome is simulated, loopback, fixture, or physical.
-- D-012. Structured tracing is implemented. Sentry is not configured.
+- D-012. Structured tracing is implemented. Sentry is optional and off unless a DSN is set.
 - D-014. Playwright is the default browser adapter.
 
 ## Schemas and versions
@@ -69,19 +69,23 @@ Without `WAYFINDER_DEVKIT_PORT`, the simulator acknowledges and the UI says the 
 
 ## Exact acceptance tests
 
-Last local run: 65 passed from the repo venv (`pytest`). CI must report the current count. Do not treat 65 as a permanent number.
+The README records the last counted run. CI must report the current count.
 
-| File | Count | Covers |
-|---|---|---|
-| `tests/test_wayfinder.py` | 25 | Fixture orientation, step-free, confirm and decline, injection, number 9, lockout, protocol rejection, Braille |
-| `tests/test_serial_contract.py` | 4 | Loopback contract |
-| `tests/accessibility/test_smoke.py` | 2 | Keyboard path, labels, contrast. The first six focusable ids are sensitive. |
-| `tests/integration/test_demo_script.py` | 1 | Harbor Line script |
-| `tests/test_browser_planner.py` | 12 | Offline planner, stamp, injection, sensitive fields, gateway entry, trace sink, motor payload, glance |
-| `tests/browser/test_browser_mvp.py` | 20 | FAQ open, read, follow, back; search; typed entry; form decline and confirm; unsupported; out-of-range; stale choice; stale confirmation; injection; receipt mismatch; trace evidence; public page; BOX parity |
-| `tests/integration/test_demo_script_browser.py` | 1 | The browser demo script |
+| File | Covers |
+|---|---|
+| `tests/test_wayfinder.py` | Fixture orientation, step-free, confirm and decline, injection, number 9, lockout, protocol rejection, Braille |
+| `tests/test_serial_contract.py` | Loopback contract, port discovery, firmware strings |
+| `tests/test_tactile_loop.py` | Word cues and the button and analog stand-ins |
+| `tests/test_access_input.py` | Voice phrases, camera signals, and the same rules in `voice.js` and `vision.js` (needs Node) |
+| `tests/test_semantic_shell.py`, `tests/test_command_routing.py`, `tests/test_spoken_outcome.py` | Semantic state, capabilities, memory, projects, interruption, spoken results |
+| `tests/test_model_backend.py`, `tests/test_sentry_bridge.py` | Optional adapters, off by default, without live services |
+| `tests/accessibility/test_smoke.py` | Keyboard path, labels, contrast. The first six focusable ids are sensitive. |
+| `tests/test_browser_planner.py` | Offline planner, stamp, injection, sensitive fields, gateway entry, trace sink, motor payload, glance |
+| `tests/browser/test_browser_mvp.py` | FAQ, search, form, unsupported, stale and out-of-range choices, injection, receipt mismatch, public page |
+| `tests/browser/test_browser_url.py` | Typed addresses, select menus, `wait_for_change`, unlabeled controls |
+| `tests/integration/` | The fixture script and the browser demo script |
 
-Browser tests need `playwright install chromium`. They skip if Playwright is not importable, and they skip individual cases if Chromium cannot start. The public-page test accepts a real https observation or an honest failure.
+Browser tests need `playwright install chromium`. They skip if Playwright is not importable. If Chromium cannot start, most skip and a few fail, so install it first. The public-page test accepts a real https observation or an honest failure.
 
 ## Known verified facts
 
@@ -107,7 +111,7 @@ Browser tests need `playwright install chromium`. They skip if Playwright is not
 - Do not revive `esp32_c3_display`, `esp32_s3_gateway`, board-to-board addressing, or `uart`.
 - Do not mark a simulator or loopback result as a physical motor run. Do not say a servo is attached.
 - Do not send raw image, audio, or frame fields. Page, camera, and speech text are untrusted.
-- Do not make the Harbor Line fixture depend on Playwright or a model. Do not claim Sentry, an LLM, Browser Use, or a physical ACK until they work.
+- Do not make the Harbor Line fixture depend on Playwright or a model. Do not claim Browser Use or a physical ACK until they work. Do not claim Sentry or a model in a demo where they are switched off.
 
 ## Evidence produced
 
@@ -128,6 +132,6 @@ The offline fallback is Harbor Line with all boards unplugged and `WAYFINDER_DEV
 ## Next work
 
 1. Hardware, only when the parts are in hand: identify the motor's driver, supply, and signal. Enumerate the DevKit. Get a typed ACK. Adapt the firmware source for the motor. Then run one pose and measure latency. Update `docs/hardware/wiring.md` and `pinouts.md` with verified facts.
-2. Optional reaches that stay removable: a model-backed reader, Browser Use or an extension as a second adapter, a Sentry exporter reading the NDJSON file, more page patterns, `choose_option` and `wait_for_change` primitives.
+2. Optional reaches that stay removable: Browser Use or an extension as a second adapter, and more page patterns.
 3. BOX display and touch firmware (Phase 6), then voice and perception (Phase 7).
 4. Do not add Harbor Line features. Do not migrate the wire format.

@@ -40,6 +40,8 @@ The LA Hacks sponsor guide that arrived afterward adds constraints. The browser-
 
 7. **Sponsor tools are adapters.** Playwright is the only browser adapter implemented. Browser Use, a browser extension, a model, Sentry, Fetch.ai, Creao, Even G2, and QNX are not implemented and are not claimed. The Mac side ships two removable software items that stand in for sponsor-style asks without a sponsor SDK: an NDJSON trace file (`WAYFINDER_TRACE_FILE`) that a collector can read, and a text-only "quiet glance" projection of the same state. Neither is a Sentry or Even Realities integration.
 
+> Note (2026-12-24): decision 7 describes October 18. A model backend, a Sentry bridge, and a Fetch.ai Reader agent were added afterward as removable adapters that are off by default.
+
 ## Consequences
 
 - `/api/health` reports proposal version `2.4` and actuator `130_mini_dc_brushless`.

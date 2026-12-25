@@ -82,7 +82,7 @@ const WayfinderVoiceGrammar = (() => {
     /^(?:set|fill in|fill|enter|type|put) .+ (?:to|with|as) .+$/,
   ];
   const OPEN = /^(?:open|go to|show|load)(?: the)? ([a-z ]+?)(?: page)?$/;
-  const NUMBER = /^(?:(?:number|option) )?([1-5]|one|two|three|four|five)$/;
+  const NUMBER = /^(?:(?:do|choose|pick|press) )?(?:(?:number|option) )?([1-5]|one|two|three|four|five)$/;
 
   function normalize(raw) {
     return String(raw)
@@ -186,6 +186,7 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
 
     const toggle = document.querySelector("#voice-toggle");
     const talk = document.querySelector("#voice-talk");
+    const muteMic = document.querySelector("#voice-mute");
     const heard = document.querySelector("#voice-heard");
     const speechToggle = document.querySelector("#speech-toggle");
     const textForm = document.querySelector("#voice-text-form");
@@ -196,15 +197,29 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     let micIntent = false;
     let micMuted = false;
     let micBlocked = false;
+    let micReason = "";
     let recognizer = null;
     let restartTimer = null;
-    let failures = 0;
+    // idle | starting | listening. A second start() while listening throws InvalidStateError.
+    let phase = "idle";
+    // Set on onstart, cleared on onend. Distinguishes "already running" from "start() failed".
+    let alive = false;
+    let announced = false;
     let speaking = false;
     let speakingUntil = 0;
+    let speakToken = 0;
+    let lastUtterance = "";
+    let ignoreSpeechUntil = 0;
+    let startingAt = 0;
     let lastSpokenTurn = null;
     let lastSession = null;
     let orientationBlocked = false;
-    let first = true;
+    // Speech, the mic, and restarts stay off until a gesture calls arm().
+    let audioArmed = false;
+    let orientationSpoken = false;
+    // Rapid onend (Chrome ends recognition immediately) backs off instead of calling start() in a loop.
+    let restartDelay = 1000;
+    let nextStartAt = 0;
 
     const HELP_TEXT =
       "You can say: what is here. Next. Previous. Confirm. Back. Stop. Wait. What did you just say. Explain that. " +
@@ -212,6 +227,32 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       "Find the hours. Request the north room. Open shop, jobs, faq, search, or form. " +
       "Open example dot org. Switch to braille. Mute. Or a number from one to five.";
     const HARD_STOP = new Set(["stop", "quiet", "be quiet", "silence", "hush", "mute", "mute audio", "wait"]);
+    const FILLER = new Set(["uh", "um", "ah", "eh", "hmm", "hm", "mm", "huh", "er", "oh"]);
+
+    function tooThin(raw) {
+      const n = WayfinderVoiceGrammar.normalize(raw);
+      if (!n || FILLER.has(n)) return true;
+      // A lone letter is noise. A digit is a real option.
+      return n.length < 2 && !/^[1-5]$/.test(n);
+    }
+
+    function branchIndex(raw) {
+      const n = WayfinderVoiceGrammar.normalize(raw);
+      const state = app.state();
+      if (!state || !n) return -1;
+      return state.branches.findIndex((branch) => WayfinderVoiceGrammar.normalize(branch.label) === n);
+    }
+
+    // The mic hearing our own sentence is not a command. A real command still is,
+    // even when the prompt just said those words.
+    function echoOfUs(raw) {
+      const n = WayfinderVoiceGrammar.normalize(raw);
+      if (!n || !lastUtterance || n.length < 8) return false;
+      const command = WayfinderVoiceGrammar.interpret(raw);
+      if (command.kind !== "unknown") return false;
+      if (branchIndex(raw) >= 0) return false;
+      return lastUtterance.includes(n);
+    }
 
     function say(message) {
       heard.textContent = message;
@@ -232,48 +273,112 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
     function reportMic() {
       const status = micStatus();
       const chip = document.querySelector("#chip-mic");
+      const words = {
+        available: "MIC off",
+        armed: "MIC listening",
+        muted: "MIC muted",
+        blocked: "MIC blocked",
+        unsupported: "MIC not supported here",
+      };
+      const live = {
+        available: "MIC off.",
+        armed: "MIC listening.",
+        muted: "MIC muted.",
+        blocked: micReason || "Microphone permission was denied. The microphone stays off.",
+        unsupported: "MIC not supported in this browser.",
+      };
       if (chip) {
-        const words = {
-          available: "MIC: off. Press V to arm",
-          armed: "MIC: live, listening",
-          muted: "MIC: muted",
-          blocked: "MIC: blocked by the browser",
-          unsupported: "MIC: not supported here",
-        };
         chip.textContent = words[status];
         chip.dataset.status = status;
       }
-      toggle.setAttribute("aria-pressed", String(status === "armed"));
-      toggle.textContent = status === "armed" ? "Mute microphone" : status === "muted" ? "Unmute microphone" : "Arm microphone";
-      talk.setAttribute("aria-pressed", String(status === "armed"));
+      const listening = status === "armed";
+      toggle.setAttribute("aria-pressed", String(listening));
+      toggle.textContent = listening ? "Microphone listening" : "Arm microphone";
+      if (muteMic) {
+        muteMic.setAttribute("aria-pressed", String(status === "muted"));
+        muteMic.textContent = status === "muted" ? "Unmute microphone" : "Mute microphone";
+      }
+      talk.setAttribute("aria-pressed", String(listening));
+      app.setCaptureStatus({ mic: live[status] });
       app.reportChannel({ mic: status });
     }
 
-    function shutUp() {
+    // fromTap: a button press is the command, so leftover mic echo of the old sentence is dropped.
+    // speakToken drops late onend/onerror from the utterance we just cancelled. Those events
+    // used to clear `speaking` while the new sentence was still playing, so barge-in never fired.
+    function barge(fromTap) {
+      speakToken += 1;
       speaking = false;
-      if (synth) synth.cancel();
+      speakingUntil = 0;
+      if (fromTap) ignoreSpeechUntil = performance.now() + 450;
+      if (synth && audioArmed) synth.cancel();
+    }
+
+    function shutUp() {
+      barge(false);
     }
 
     function speak(message) {
-      if (!synth || !message || muted()) return;
-      synth.cancel();
+      // A render, a poll, or script load must not talk. Only an armed gesture reaches here.
+      if (!audioArmed || !synth || !message || muted()) return;
+      const token = ++speakToken;
+      lastUtterance = WayfinderVoiceGrammar.normalize(message);
       const utterance = new SpeechSynthesisUtterance(message);
       utterance.rate = 1;
+      const capMs = Math.min(20000, 1200 + String(message).length * 80);
+      speakingUntil = performance.now() + capMs;
       utterance.onstart = () => {
+        if (token !== speakToken) return;
         speaking = true;
+        speakingUntil = performance.now() + capMs;
       };
       utterance.onend = () => {
+        if (token !== speakToken) return;
         speaking = false;
-        speakingUntil = performance.now() + 500;
+        speakingUntil = performance.now() + 1200;
       };
       utterance.onerror = (event) => {
+        if (token !== speakToken) return;
         speaking = false;
+        if (event.error === "interrupted" || event.error === "canceled") return;
         if (event.error === "not-allowed") {
           orientationBlocked = true;
           say("The browser blocked spoken output until you press a key or a button. The text is on this page.");
         }
       };
-      synth.speak(utterance);
+      const sayIt = () => {
+        if (token !== speakToken || muted()) return;
+        synth.speak(utterance);
+      };
+      // cancel() and speak() in the same turn makes Chrome drop the new utterance.
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        window.setTimeout(sayIt, 50);
+      } else {
+        sayIt();
+      }
+      window.setTimeout(() => {
+        if (token !== speakToken) return;
+        speaking = false;
+        if (performance.now() >= speakingUntil) speakingUntil = performance.now() + 1200;
+      }, capMs);
+    }
+
+    // Meaningful speech (not silence) cuts TTS immediately. Partials do not run a command.
+    function acceptRecognition(transcript, isFinal) {
+      const text = String(transcript || "");
+      if (!text.trim()) return;
+      const normalized = WayfinderVoiceGrammar.normalize(text);
+      // Our own sentence is not a command. Hearing it used to send a turn, which spoke again.
+      if ((speaking || performance.now() < speakingUntil) && !HARD_STOP.has(normalized)) return;
+      if (isFinal && performance.now() < ignoreSpeechUntil && !HARD_STOP.has(normalized)) return;
+      if (tooThin(text)) {
+        if (isFinal) say(`Heard: “${text.trim()}”.`);
+        return;
+      }
+      if (echoOfUs(text)) return;
+      barge(false);
+      if (isFinal) handle(text);
     }
 
     function branchLabelList(state) {
@@ -319,96 +424,203 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
 
     // ---- microphone: armed once, then kept open --------------------------------------
 
+    function shouldListen() {
+      return Boolean(Recognition) && micIntent && !micMuted && !micBlocked;
+    }
+
+    function releaseRecognizer() {
+      const old = recognizer;
+      recognizer = null;
+      if (!old) return;
+      old.onstart = null;
+      old.onresult = null;
+      old.onerror = null;
+      old.onend = null;
+      try {
+        old.abort();
+      } catch (_error) {
+        // Already stopped.
+      }
+    }
+
     function stopRecognizer() {
       clearTimeout(restartTimer);
-      if (recognizer) {
-        recognizer.onend = null;
-        try {
-          recognizer.abort();
-        } catch (_error) {
-          // Already stopped.
+      restartTimer = null;
+      phase = "idle";
+      alive = false;
+      releaseRecognizer();
+    }
+
+    function noteFlap() {
+      restartDelay = Math.min(8000, Math.max(1000, restartDelay * 2));
+      nextStartAt = performance.now() + restartDelay;
+    }
+
+    function scheduleRestart() {
+      if (!shouldListen()) return;
+      if (restartTimer) return;
+      if (alive || phase === "listening" || phase === "starting") return;
+      const wait = Math.max(restartDelay, nextStartAt - performance.now(), 1000);
+      restartTimer = setTimeout(() => {
+        restartTimer = null;
+        startRecognizer();
+      }, wait);
+    }
+
+    function buildRecognizer() {
+      const rec = new Recognition();
+      rec.lang = document.documentElement.lang || "en-US";
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      rec.onstart = () => {
+        alive = true;
+        phase = "listening";
+        if (!announced) {
+          announced = true;
+          say("MIC listening. Say a command.");
         }
-      }
-      recognizer = null;
+        reportMic();
+      };
+      rec.onresult = (event) => {
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          const transcript = result[0] ? result[0].transcript : "";
+          // A meaningful partial cancels TTS now. Only a finished result runs the command.
+          acceptRecognition(transcript, Boolean(result.isFinal));
+        }
+      };
+      rec.onerror = (event) => {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed" || event.error === "audio-capture") {
+          micBlocked = true;
+          phase = "idle";
+          alive = false;
+          micReason = event.error === "audio-capture"
+            ? "No microphone was found. The microphone stays off."
+            : event.error === "service-not-allowed"
+              ? "This browser will not run speech recognition here. The microphone stays off."
+              : "Microphone permission was denied. The microphone stays off.";
+          say(micReason);
+          speak(micReason);
+          reportMic();
+          return;
+        }
+        // network often ends the session without a following onend. Restart while still armed, with backoff.
+        if (event.error === "network" || event.error === "aborted") {
+          alive = false;
+          phase = "idle";
+          noteFlap();
+          scheduleRestart();
+        }
+        // no-speech is not fatal. onend restarts while still armed.
+      };
+      rec.onend = () => {
+        const ran = performance.now() - startingAt;
+        alive = false;
+        if (phase === "listening" || phase === "starting") phase = "idle";
+        if (!shouldListen()) return;
+        if (ran < 1500) noteFlap();
+        else {
+          restartDelay = 1000;
+          nextStartAt = performance.now() + restartDelay;
+        }
+        scheduleRestart();
+      };
+      return rec;
     }
 
     function startRecognizer() {
-      if (!Recognition || !micIntent || micMuted || micBlocked) return;
-      stopRecognizer();
-      recognizer = new Recognition();
-      recognizer.lang = document.documentElement.lang || "en-US";
-      recognizer.continuous = true;
-      recognizer.interimResults = false;
-      recognizer.maxAlternatives = 1;
-      recognizer.onstart = () => {
-        failures = 0;
-        say("Microphone is live. Say a command. Press V or the Mute button to close it.");
-      };
-      recognizer.onresult = (event) => {
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          if (!event.results[i].isFinal) continue;
-          const transcript = event.results[i][0].transcript;
-          // Our own voice comes back through the mic. While speaking, only a hard stop counts.
-          const talking = speaking || performance.now() < speakingUntil;
-          if (talking && !HARD_STOP.has(WayfinderVoiceGrammar.normalize(transcript))) continue;
-          handle(transcript);
-        }
-      };
-      recognizer.onerror = (event) => {
-        const reasons = {
-          "not-allowed": "Microphone permission was denied. Allow the microphone for this page, or use the command box.",
-          "service-not-allowed": "This browser will not run speech recognition here. Use the command box.",
-          "audio-capture": "No microphone was found. Use the command box.",
-          network: "Speech recognition needs the browser's online service and could not reach it. Use the command box.",
-          "no-speech": "",
-          aborted: "",
-        };
-        if (event.error === "not-allowed" || event.error === "service-not-allowed" || event.error === "audio-capture") {
-          micBlocked = true;
-          reportMic();
-        }
-        const message = event.error in reasons ? reasons[event.error] : `Speech recognition stopped: ${event.error}.`;
-        if (message) {
-          say(message);
-          speak(message);
-        }
-      };
-      recognizer.onend = () => {
-        recognizer = null;
-        if (micIntent && !micMuted && !micBlocked) {
-          failures += 1;
-          restartTimer = setTimeout(startRecognizer, Math.min(5000, 250 * failures));
-        }
-      };
+      if (!shouldListen()) return;
+      // Already hearing or a start() is in flight. A second start() throws and used to reschedule immediately.
+      if (alive || phase === "listening" || phase === "starting") return;
+      if (performance.now() < nextStartAt) {
+        scheduleRestart();
+        return;
+      }
+      if (!recognizer) recognizer = buildRecognizer();
+      phase = "starting";
+      startingAt = performance.now();
       try {
         recognizer.start();
-      } catch (_error) {
-        say("Could not start the microphone. Try again, or use the command box.");
+      } catch (error) {
+        phase = "idle";
+        if (error && error.name === "InvalidStateError") {
+          if (alive) {
+            phase = "listening";
+            return;
+          }
+          // This instance is stuck. Replace it and try again later so the mic does not stay dead.
+          releaseRecognizer();
+        }
+        noteFlap();
+        scheduleRestart();
       }
     }
 
-    // One control: arm on first use, then mute or unmute. Never needs a settings step.
-    function toggleMic() {
+    // Arm stays on. Mute is a separate control. This never stops a live microphone.
+    function armMic() {
       if (!Recognition) {
         say("Speech recognition is not available in this browser. The typed command box and the voice text box below still work.");
         reportMic();
         return;
       }
-      if (!micIntent) {
-        micIntent = true;
-        micMuted = false;
-        micBlocked = false;
-        shutUp();
-        startRecognizer();
-      } else if (micMuted) {
-        micMuted = false;
-        micBlocked = false;
+      if (micBlocked) {
+        say(micReason || "Microphone permission was denied. The microphone stays off.");
+        reportMic();
+        return;
+      }
+      if (micIntent && (alive || phase === "listening" || phase === "starting")) {
+        reportMic();
+        return;
+      }
+      micIntent = true;
+      if (!micMuted) startRecognizer();
+      reportMic();
+    }
+
+    function armSpeech() {
+      orientationBlocked = false;
+      if (!synth || muted()) return;
+      try {
+        synth.resume();
+      } catch (_error) {
+        // resume() is a no-op when speech is already allowed.
+      }
+    }
+
+    function arm() {
+      const firstArm = !audioArmed;
+      audioArmed = true;
+      armSpeech();
+      armMic();
+      if (firstArm && !orientationSpoken && !muted()) {
+        orientationSpoken = true;
+        const current = app.state();
+        if (current) speak(orientation(current));
+      }
+    }
+
+    // Spoken reply for a turn the person asked for. Rendering alone must not call this.
+    function announce(state) {
+      if (!audioArmed || !state || muted()) return;
+      if (state.turn_id === lastSpokenTurn) return;
+      lastSpokenTurn = state.turn_id;
+      lastSession = state.session_id;
+      speak(state.speech || "");
+    }
+
+    function setMicMuted(next) {
+      if (!micIntent || micBlocked) {
+        say("The microphone is not on.");
+        return;
+      }
+      micMuted = next;
+      if (next) {
+        stopRecognizer();
+        say("Microphone muted. Nothing is being listened to.");
+      } else {
         startRecognizer();
         say("Microphone unmuted.");
-      } else {
-        micMuted = true;
-        stopRecognizer();
-        say("Microphone muted. Nothing is being listened to. Press V to unmute.");
       }
       reportMic();
     }
@@ -507,6 +719,12 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
           return;
         }
         default: {
+          const named = branchIndex(raw);
+          if (named >= 0) {
+            setCursor(named);
+            await send({ action_id: state.branches[named].id });
+            return;
+          }
           const message = "I did not catch a command. Say help for the list.";
           say(`Heard: “${raw}”. ${message}`);
           speak(message);
@@ -516,41 +734,41 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
 
     document.addEventListener("wayfinder:render", (event) => {
       const state = event.detail;
-      const cursor = state.branch_cursor ? state.branch_cursor.index : 0;
-      setCursor(cursor);
-      speechToggle.setAttribute("aria-pressed", String(Boolean(state.speech_muted)));
-      speechToggle.textContent = state.speech_muted ? "Unmute spoken audio" : "Mute spoken audio";
-      if (state.speech_muted) shutUp();
-      const newSession = state.session_id !== lastSession;
-      lastSession = state.session_id;
-      if (first) {
-        first = false;
-        lastSpokenTurn = state.turn_id;
-        speak(orientation(state));
+      if (!state) return;
+      try {
+        const cursor = state.branch_cursor ? state.branch_cursor.index : 0;
+        setCursor(cursor);
+        speechToggle.setAttribute("aria-pressed", String(Boolean(state.speech_muted)));
+        speechToggle.textContent = state.speech_muted ? "Unmute spoken audio" : "Mute spoken audio";
+        if (state.speech_muted) shutUp();
+        // A re-render must not start the mic, restart recognition, or speak.
         reportMic();
-        return;
+        lastSession = state.session_id;
+      } catch (error) {
+        console.error(error);
       }
-      if (state.turn_id === lastSpokenTurn && !newSession) return;
-      lastSpokenTurn = state.turn_id;
-      // Say the new line. Whatever was still being said was already cut off by the new turn.
-      if (newSession) speak(orientation(state));
-      else speak(state.speech);
     });
 
-    toggle.addEventListener("click", toggleMic);
-    talk.addEventListener("click", () => {
-      if (orientationBlocked && app.state()) speak(orientation(app.state()));
-      orientationBlocked = false;
-      if (!micIntent || micMuted) toggleMic();
-      else say("The microphone is already live. Just speak.");
+    toggle.addEventListener("click", arm);
+    talk.addEventListener("click", arm);
+    if (muteMic) {
+      muteMic.addEventListener("click", () => {
+        if (app.armingGesture()) return;
+        setMicMuted(!micMuted);
+      });
+    }
+    speechToggle.addEventListener("click", () => {
+      if (app.armingGesture()) return;
+      setSpeechMuted(!muted());
     });
-    speechToggle.addEventListener("click", () => setSpeechMuted(!muted()));
 
     textForm.addEventListener("submit", (event) => {
       event.preventDefault();
       const value = textInput.value.trim();
       if (!value) return;
       textInput.value = "";
+      // Typing a line is a gesture for spoken output only. It does not open the mic or the camera.
+      audioArmed = true;
       handle(value);
     });
 
@@ -561,16 +779,49 @@ if (typeof document !== "undefined" && window.WayfinderApp) {
       const key = event.key.toLowerCase();
       if (key === "v" || (event.key === " " && (tag === "BODY" || tag === "HTML"))) {
         event.preventDefault();
-        toggleMic();
+        arm();
       } else if (key === "m") {
+        if (app.armingGesture()) return;
         event.preventDefault();
         setSpeechMuted(!muted());
       }
     });
 
-    window.addEventListener("pagehide", stopRecognizer);
+    window.addEventListener("pagehide", () => {
+      micIntent = false;
+      stopRecognizer();
+    });
 
-    window.WayfinderVoice = { handle, grammar: WayfinderVoiceGrammar, micStatus };
+    // If start() never reaches onstart, bring it back. This does not call start() while one is running,
+    // and it waits out the same backoff as onend so a flapping engine cannot spin.
+    window.setInterval(() => {
+      if (!shouldListen()) return;
+      if (phase === "starting" && performance.now() - startingAt > 8000) {
+        alive = false;
+        phase = "idle";
+        releaseRecognizer();
+        noteFlap();
+        scheduleRestart();
+        return;
+      }
+      if (alive || phase === "listening" || phase === "starting" || restartTimer) return;
+      if (performance.now() < nextStartAt) return;
+      startRecognizer();
+    }, 3000);
+
+    window.WayfinderVoice = {
+      handle,
+      grammar: WayfinderVoiceGrammar,
+      micStatus,
+      arm,
+      announce,
+      barge,
+      shutUp,
+      // Same path as the recognizer. Finals run the command. Partials only cut TTS.
+      simulateResult(transcript, isFinal = true) {
+        acceptRecognition(transcript, isFinal);
+      },
+    };
 
     if (!Recognition) {
       say("Speech recognition is not available in this browser, so the mic cannot listen. The typed command form and the voice text box still work.");

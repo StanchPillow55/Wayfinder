@@ -72,9 +72,33 @@ _SAVE_PROJECT = (
     re.compile(r"^(?:save|name)(?: this| my| the)? (?:project|workspace|search|task) (?P<n>[a-z0-9 ]{2,60})$"),
 )
 _CONTINUE_PROJECT = re.compile(
-    r"^(?:continue|resume|reopen|pick up)(?: with)?(?: my| the)?(?: project| workspace)?\s+(?P<n>[a-z0-9 ]{2,60})$"
+    r"^(?:continue|resume|reopen|pick up)(?:\s+(?:with|to))?(?:\s+(?:my|the))?(?:\s+(?:project|workspace))?\s+(?P<n>[a-z0-9 ]{2,60})$"
 )
+_NAMED_PROJECT = re.compile(r"^project\s+(?P<n>[a-z0-9 ]{2,60})$")
+_OPEN_PAGE = {
+    "shop": "shop",
+    "the shop": "shop",
+    "show shop": "shop",
+    "show the shop": "shop",
+    "open shop": "shop",
+    "open the shop": "shop",
+    "jobs": "jobs",
+    "the jobs": "jobs",
+    "show jobs": "jobs",
+    "show the jobs": "jobs",
+    "open jobs": "jobs",
+    "open the jobs": "jobs",
+    "job board": "jobs",
+    "show job board": "jobs",
+    "show the job board": "jobs",
+}
+_CONTINUE_NAME_SKIP = {
+    "please", "now", "reading", "goal", "plan", "the goal", "my goal", "with it", "it",
+}
 _FORGET = re.compile(r"^(?:forget|drop|remove|clear)(?: that| the| my)?(?: (?P<n>[a-z$0-9 -]{2,40}?))?(?: constraint| preference)$")
+_ADD_CONSTRAINT = re.compile(
+    r"^(?:please )?(?:add|set|use)(?: the| a| my)?(?: constraint(?: of)? .{2,80}| .{2,80} constraint)$"
+)
 _LIMIT = re.compile(r"^(?:show|give me|use|limit(?: options)? to|only)(?: me)?(?: about| just)?\s+(?P<n>3|three|5|five)(?: options| choices| branches)?$")
 _FEWER = {"fewer options", "fewer choices", "shorter list", "fewer branches"}
 _MOREOPT = {"more options", "more choices", "longer list", "more branches"}
@@ -273,6 +297,8 @@ def _meta(raw: str, normalized: str, channel: str) -> Intent | None:
     match = _FORGET.match(normalized)
     if match:
         return Intent(type="forget_constraint", text=raw, channel=channel, value=(match.group("n") or "").strip() or None)
+    if _ADD_CONSTRAINT.match(normalized):
+        return Intent(type="add_constraint", text=raw, channel=channel)
     match = _LIMIT.match(normalized)
     if match:
         count = "3" if match.group("n") in {"3", "three"} else "5"
@@ -286,6 +312,11 @@ def _meta(raw: str, normalized: str, channel: str) -> Intent | None:
         word = match.group("c")
         channel_id = {"speech": "audio", "screen": "visual"}.get(word, word)
         return Intent(type="set_preference", text=raw, channel=channel, field="preferred_channels", value=channel_id)
+    if normalized in _OPEN_PAGE:
+        return Intent(type="open_page", text=raw, channel=channel, value=_OPEN_PAGE[normalized])
+    match = _NAMED_PROJECT.match(normalized)
+    if match:
+        return Intent(type="save_project", text=raw, channel=channel, value=match.group("n").strip())
     match = _GOAL_PREFIX.match(normalized) or _INTERRUPT_ONLY.match(normalized)
     if match:
         # The interruption word is kept in the text so the orchestrator can say the priority changed.
@@ -295,8 +326,10 @@ def _meta(raw: str, normalized: str, channel: str) -> Intent | None:
         if match:
             return Intent(type="save_project", text=raw, channel=channel, value=match.group("n").strip())
     match = _CONTINUE_PROJECT.match(normalized)
-    if match and match.group("n").strip() not in {"please", "now", "reading", "goal", "plan", "the goal", "my goal", "with it"}:
-        return Intent(type="continue_project", text=raw, channel=channel, value=match.group("n").strip())
+    if match:
+        name = re.sub(r"^(?:to|my|the)\s+", "", match.group("n").strip()).strip()
+        if name and name not in _CONTINUE_NAME_SKIP:
+            return Intent(type="continue_project", text=raw, channel=channel, value=name)
     return None
 
 

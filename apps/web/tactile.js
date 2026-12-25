@@ -31,6 +31,8 @@
   let polling = false;
   let lastSeq = 0;
   let sliderTimer = null;
+  let pollTimer = null;
+  let bound = false;
 
   function node(id) {
     return document.querySelector(id);
@@ -135,7 +137,12 @@
       if (!lastState || lastState.session_id !== sessionId) return;
       if (status.input_seq !== lastSeq || status.turn_id !== lastState.turn_id) {
         const full = await fetch(`/api/sessions/${sessionId}`);
-        if (full.ok) publishState(await full.json());
+        if (!full.ok) return;
+        const next = await full.json();
+        if (!lastState || lastState.session_id !== sessionId) return;
+        const nextSeq = next.tactile_input ? next.tactile_input.seq : 0;
+        if (next.turn_id === lastState.turn_id && nextSeq === lastSeq) return;
+        publishState(next);
       }
     } catch (error) {
       // No Mac answer this round. The next poll retries.
@@ -145,6 +152,8 @@
   }
 
   function bind() {
+    if (bound) return;
+    bound = true;
     for (const button of document.querySelectorAll("[data-tactile-input]")) {
       button.addEventListener("click", () => sendInput(button.dataset.tactileInput));
     }
@@ -156,7 +165,7 @@
       });
     }
     window.addEventListener("wayfinder:braille-word", onWord);
-    setInterval(poll, POLL_MS);
+    if (!pollTimer) pollTimer = setInterval(poll, POLL_MS);
   }
 
   function render(state) {

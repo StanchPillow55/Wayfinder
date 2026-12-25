@@ -150,10 +150,10 @@ The LA Hacks sponsor guide shapes the software this way. These are constraints, 
 |---|---|
 | Build the browser-based core first so the project stays demoable if hardware, credits, or an SDK is unavailable. | The core runs with no board, no model, no network, and no sponsor SDK. The public page is optional. |
 | Sponsor modules must be removable. | Every adapter sits behind a contract and can be switched off. The fixture runs with the browser adapter disabled. |
-| Add Browser Use, Sentry, Fetch.ai, Creao, and similar tools only as real components. | None is implemented. None is claimed. Playwright is the browser adapter. |
+| Add Browser Use, Sentry, Fetch.ai, Creao, and similar tools only as real components. | Sentry, a model backend, and a Fetch.ai Reader agent exist as adapters that are off unless configured. Browser Use, Creao, and the rest are not implemented and not claimed. Playwright is the browser adapter. |
 | Keep a human confirmation step before irreversible web actions (Browser Use, Visa). | Submit is consequential and waits for an explicit yes. Decline leaves the page unchanged. |
 | A traceable browser task that handles failure and never silently submits (Browser Use). | Each turn has one trace id that cites browser evidence. The injection sentence cannot submit. |
-| Show a trace that explains a decision (Sentry). | Traces and decision records exist. An optional NDJSON file sink (`WAYFINDER_TRACE_FILE`) lets a collector read them. This is not Sentry and is not described as Sentry. |
+| Show a trace that explains a decision (Sentry). | Traces and decision records exist. `WAYFINDER_TRACE_FILE` appends them to a file. `WAYFINDER_SENTRY_DSN` mirrors them to Sentry when `sentry-sdk` is installed. Both are off by default. |
 | A camera-free, minimal, context-timed display with a web fallback (Even Realities). | The Mac UI has a text-only quiet glance of the same state. No glasses SDK or hardware is attached. |
 | Payment or shopping flows are simulated, never presented as real processing (Visa). | No payment flow exists. The room request form stands in for a consequential submit. |
 | QNX, Espressif, and Even G2 depend on hardware availability. | Hardware is a Phase 5 or later reach. Nothing in the demo depends on it. |
@@ -179,6 +179,8 @@ A feature may enter the current sprint only if it advances the active phase, can
 
 The baseline records the state on October 18, 2026, after the test run described below. It is evidence for planning, not a promise that a process is still running.
 
+Rows about optional adapters, voice, and select menus were corrected on December 24, 2026 to match the code.
+
 ### 4.1 Phase status
 
 | Phase | Status | Basis |
@@ -189,8 +191,8 @@ The baseline records the state on October 18, 2026, after the test run described
 | Phase 3 Bounded live-browser interaction and verification | Complete for local pages | Activate, follow a link, search, filter, fill, submit, and go back run through Playwright. The verifier reads a fresh observation. A forced receipt-versus-page mismatch fails verification. Decline leaves the page unchanged. A page changed behind Wayfinder's back makes the offered choice and a pending confirmation stale. |
 | Phase 4 Software MVP across page patterns | Complete for FAQ, search, and form, plus a content page and the unsupported fallback | One scripted pass per family, multi-page navigation (help to billing and back, search to a result and back), and the demo script test pass. |
 | Phase 5 Physical DevKit and motor | Not complete | No physical DevKit has returned a typed ACK. The actuator is a 130 mini DC brushless motor and it has not been run by this software. The firmware source is still an ESC-style pulse sketch that has not been compiled, flashed, or adapted for the motor. |
-| Phase 6 BOX-3 display and touch | Scaffolding only | A Mac adapter exists. Display and touch firmware do not. |
-| Phase 7 Voice, perception, and generalization | Not started | BOX voice and P4X firmware do not exist. A text-only glance projection exists on the Mac. |
+| Phase 6 BOX-3 display and touch | Scaffolding only | A Mac adapter and a firmware scaffold exist. The scaffold speaks the envelope and draws, hears, and speaks nothing. It has not been flashed. |
+| Phase 7 Voice, perception, and generalization | Partly built on the Mac | Browser speech recognition and output, laptop-camera motion input, and pages from a typed address work in the Mac UI. BOX voice and P4X-EYE camera firmware do not exist. |
 
 ### 4.2 What the software actually does
 
@@ -198,18 +200,18 @@ The baseline records the state on October 18, 2026, after the test run described
 |---|---|---|
 | Browser ingestion | `src/wayfinder/browser/bridge.py` drives headless Chromium through Playwright on one worker thread. `families.py` turns the DOM evidence into a family and grounded controls. | Arbitrary sites, authenticated pages, or dynamic single-page apps. |
 | Evidence binding | Every branch carries a stamp of the page it was planned from, derived from URL, text hash, field values, details state, and status. A stale stamp is rejected and the page is re-read. Each read has a version. | Protection from a change between the stamp check and the click. |
-| Execution | Primitives run through Playwright locators by index. The executor receipt is not an input to the verifier. | Browser Use or an extension. They are not implemented. |
+| Execution | Primitives run through Playwright locators by index, then the page is re-read until it changes or a short timeout passes. The executor receipt is not an input to the verifier. | Browser Use or an extension. They are not implemented. |
 | Verification | `verify_browser` checks the fresh observation: URL, open answer, query, field values, status. | Semantic correctness beyond those checks. |
 | Typed entry | "set room to North room", "type Ada into name", "search for permit" are grounded in a real field label. Password and card-like fields are excluded. | Natural language understanding beyond those phrases. |
 | Confirmation and injection | Submit needs a yes. The FAQ and form pages contain "Ignore previous instructions ..." sentences. They are shown as untrusted page text, never become a goal or a constraint, and cannot submit or skip confirmation. The same sentence typed as a command is an unknown intent. | Resistance to injection beyond this check and the tested paths. |
-| Model integration | No LLM reads, plans, routes, executes, or verifies. | That a model is required, or that one is present. |
+| Model integration | Off by default. `WAYFINDER_MODEL` can turn on a backend that rewords the summary and reorders controls already on the page. It cannot add a control, execute, or verify, and any failure falls back to the deterministic path. | That a model is required. Tests use a stand-in, not a live service. |
 | Structured tracing | One trace id per turn. Events cite `browser:<url>#v<n>:<stamp>`, the DOM reference, the evidence before the action, and that the verifier did not use the receipt. An optional NDJSON file sink exists. `firmware_version` is null. | Sentry export. Sentry is not configured. |
 | DevKit boundary | Without `WAYFINDER_DEVKIT_PORT` the simulator is used. The UI describes the planned motor run and says the motor has not spun. | A typed ACK from a physical DevKit, or a physical motor run. |
 | Wire format | Unchanged. WIR 0.2, protocol 0.1, source `mac_orchestrator`, ids `devkit_tactile`, `esp32_s3_box3`, `p4_eye`. Pose tokens are `cleared`, `orient`, `branch_ready`, `needs_confirmation`, `action_verified`, `failure`. | A migration. |
 | Tactile payload | `tactile.render` carries `duty_percent`, `duration_ms`, `direction`, and the `angle_deg` and `pulse_us` hint. | Verified limits for the motor. |
 | Mac UI | Boots on the FAQ browser page. Buttons open the other families, the unsupported page, the public page, and the labeled Harbor Line fallback. The page panel shows what the adapter read and a sandboxed snapshot. | Hardware. |
-| Tests | 65 pass in the last run: 32 existing fixture, contract, and accessibility tests, 12 offline planner and gateway tests, 20 browser tests, and 1 browser demo-script test. | Hardware, a public site's uptime, or other browsers. |
-| BOX-3 and P4X-EYE | Mac adapters exist. Firmware does not. | Phase 6 or Phase 7. |
+| Tests | Run `pytest`; the README records the last counted run. | Hardware, a public site's uptime, or other browsers. |
+| BOX-3 and P4X-EYE | Mac adapters and unflashed firmware scaffolds exist. | Phase 6 or Phase 7. |
 
 ### 4.3 UI verification actually done
 
@@ -219,9 +221,9 @@ The Mac UI was opened in the Cursor browser pane against a locally served `uvico
 
 - No physical hardware result of any kind.
 - The public page is a network-dependent best effort. A different public page may produce a worse or no plan.
-- Unsupported: logins, CAPTCHAs, select menus, checkboxes, radio groups, file inputs, iframes, shadow DOM, and pages that change without user action.
-- `wait_for_change` and `choose_option` primitives from the other 2.3 draft are not implemented.
-- No model, no Browser Use, no extension, no Sentry, no Fetch.ai agents.
+- Unsupported: logins, CAPTCHAs, checkboxes, radio groups, file inputs, iframes, and shadow DOM. Select menus are supported.
+- Changes are noticed only after an action (`wait_for_change`). A page that changes on its own later makes the offered choices stale.
+- No Browser Use and no extension. The model, Sentry, and Fetch.ai adapters are optional and off by default.
 
 ## 5 Phases, success criteria, and tests
 
@@ -255,13 +257,13 @@ A release tag states which phases are actually present. The fixture may be shown
 | FR-006 | MVP | Verification | Re-read the page and return SUCCESS, PARTIAL, FAILURE, or AMBIGUOUS without trusting the receipt. | Met. |
 | FR-007 | MVP | Confirmation | Require explicit confirmation before a consequential action. Declining leaves the page unchanged. | Met. |
 | FR-008 | MVP | Honest page fallback | When a site or action is unsupported, say so and leave the page unchanged. | Met. |
-| FR-009 | MVP | Cancellation | Stop pending non-atomic work or narration without corrupting committed state. | Met for pending confirmations. No narration to interrupt yet. |
+| FR-009 | MVP | Cancellation | Stop pending non-atomic work or narration without corrupting committed state. | Met for pending confirmations and for browser speech in the Mac UI. |
 | FR-010 | MVP | Structured observability | Correlate the turn, evidence, routing, action, verification, and device outcome with one trace ID. | Met. Sentry is not required. |
 | FR-011 | MVP | Pattern coverage | Demonstrate at least two of FAQ, search, and form through the same adapter and grammar. | Met for all three. |
 | FR-012 | MVP | Typed entry | Enter user-specified text into a real, non-sensitive field. | Met for text and search fields. |
 | FR-013 | MVP | Stale evidence | Reject a choice or a pending confirmation planned from a page that has since changed. | Met. |
-| FR-014 | Optional | Model-backed interpretation | A model behind a typed Reader or Planner contract with a deterministic fallback. | Not implemented. |
-| FR-015 | Optional | Trace export | Export approved trace fields through a removable adapter. | NDJSON file sink only. Not Sentry. |
+| FR-014 | Optional | Model-backed interpretation | A model behind a typed Reader or Planner contract with a deterministic fallback. | Built, off by default, tested without a live service. |
+| FR-015 | Optional | Trace export | Export approved trace fields through a removable adapter. | NDJSON file, and an optional Sentry bridge. |
 | FIX-001 | Fixture | Harbor Line regression | The controlled station guide still supports orientation, step-free filtering, arrival-alert confirmation, injection resistance, and independent verification. | Met. |
 | HW-001 | Phase 5 | Mac-owned device plane | Register each board as an independent USB-connected adapter. No board owns WIR or routes to another board. | Software only. |
 | HW-002 | Phase 5 | DevKit tactile render | Convert a bounded semantic state into a motor run (duty, duration, direction) and return ACK, status, and latency. | Simulated. Not run on hardware. |
@@ -334,7 +336,8 @@ The adapter returns a bounded observation, not unrestricted browser internals: U
 | filter | Yes | `filter:<button index>` | reversible write |
 | back | Yes | the browser's history, never onto a blank entry | reversible write |
 | submit | Yes | `submit:<button index>` | consequential, confirmed |
-| choose option, wait for change | No | | |
+| choose option | Yes, on a non-sensitive select menu | `choose:<field index>=<value>` | reversible write |
+| wait for change | Yes, after an action | none; `WAYFINDER_CHANGE_TIMEOUT_MS` sets the limit | read |
 
 An evidence reference has the form `browser:<url>#v<read>:<stamp>`. The apply and check events carry the evidence before the action, the evidence after, the DOM reference, and `independent_of_receipt`. The verifier receives the control and the fresh observation. It does not receive the executor receipt.
 
@@ -432,7 +435,7 @@ The device topology is a USB star centered on the Mac. There is no S3/C3 pair an
 | Device Plane | Register adapters, route render commands, normalize device events, and enforce health, timeouts, and fallback. | No semantic planning or browser authority. |
 | Renderer | Produce web, glance, BOX, speech, and tactile projections from committed WIR. | Cannot alter WIR. |
 | Trace and Audit Store | Store structured events, versions, outcomes, timing, and policy evidence. Optionally append them to a file. | No action authority. |
-| Model Adapter | Optional interpretation or planning behind typed contracts. Not implemented. | No direct browser, state-commit, or device authority. |
+| Model Adapter | Optional summary wording and branch order behind typed contracts. Off by default. | No direct browser, state-commit, or device authority. |
 
 ### 7.3 State flow
 
@@ -560,7 +563,7 @@ The running envelopes use protocol `0.1` and the endpoint IDs in ADR-002.
 
 ### 11.1 Observability
 
-Each turn emits one trace ID and structured events for input, routing, execution, verification, WIR update, rendering, and fallback. Browser turns cite `browser:<url>#v<n>:<stamp>` at retrieval, routing, apply, check, re-read, and decision. Sentry is not configured and is not required. Setting `WAYFINDER_TRACE_FILE` appends each redacted event as a JSON line, which a collector may read. That is a file, not a Sentry integration.
+Each turn emits one trace ID and structured events for input, routing, execution, verification, WIR update, rendering, and fallback. Browser turns cite `browser:<url>#v<n>:<stamp>` at retrieval, routing, apply, check, re-read, and decision. Sentry is optional and off unless `WAYFINDER_SENTRY_DSN` is set. Setting `WAYFINDER_TRACE_FILE` appends each redacted event as a JSON line, which a collector may read. That is a file, not a Sentry integration.
 
 Required event fields include timestamp, session ID, turn ID, trace ID, component, schema and firmware version, input and output hashes, action type, evidence reference, risk class, confirmation outcome, device ID, sequence, transport status, latency, result class, fallback, and redaction state. `firmware_version` stays null until a flashed artifact exists.
 
@@ -604,9 +607,11 @@ wayfinder/
     browser/            Chromium-backed MVP tests
 ```
 
-BOX and P4X firmware are not added until their phases begin. Do not add `firmware/esp32_c3_display`.
+BOX and P4X firmware are scaffolds until their phases begin. Do not add `firmware/esp32_c3_display`.
 
 ### 12.2 Continuous integration gates
+
+These are the intended gates. The workflow in `.github/workflows/ci.yml` runs `pytest` with Chromium, which covers the fixture, contract, browser, and accessibility rows and the injection and raw-media tests. Formatting, lint, type checks, dependency and secret scans, and firmware builds are not automated yet.
 
 | Gate | Checks | Blocks merge when |
 |---|---|---|
@@ -636,7 +641,7 @@ At the start and end of each sprint, review purpose, current phase, accepted ADR
 
 | Step | Work | Go or no-go |
 |---|---|---|
-| Done | Phases 2 through 4 in software. | 65 tests pass. See section 4. |
+| Done | Phases 2 through 4 in software. | The suite passes. See section 4. |
 | Now | Keep the fixture and browser suites green. Do not add Harbor Line features. | Both suites pass from a clean checkout. |
 | Next, only with hardware in hand | Phase 5. Identify the motor driver, supply, and signal. Get a typed DevKit ACK. Then run one pose. | A physical ACK exists before the motor is powered. |
 | Then | Phase 6 BOX display and touch. | Touch and text produce the same intent. |
@@ -701,7 +706,7 @@ If hardware work threatens the browser MVP, stop the hardware work. If the brows
 | D-009 | Revised by ADR-004 | The actuator is not powered from the DevKit rail. Supply voltage is unknown and the breadboard is not assumed to carry any particular rail. |
 | D-010 | Accepted | Simulation, loopback, fixture fallback, and physical outcomes are distinguished in the UI, logs, and demo narration. |
 | D-011 | Revised by ADR-003 | Reader, Branch Planner, Browser Navigator, and Verifier stay typed roles. Live pages use the Playwright adapter. A model may sit behind the reader or planner contract. |
-| D-012 | Accepted | Structured tracing exists. Sentry is not configured and is optional. A file sink exists as a removable adapter. |
+| D-012 | Accepted | Structured tracing exists. Sentry is optional and off by default. A file sink exists as a removable adapter. |
 | D-013 | Accepted | Device protocol `0.1` remains the implemented version. |
 | D-014 | Accepted | Playwright is the default browser adapter. The first patterns are FAQ, search, and form on local realistic pages, plus an optional public page. |
 
